@@ -1,0 +1,611 @@
+// include/basalt/models/qwen4exp/wb_isa_vm.hpp
+// Generic, strictly causal C++20 interpreter for `wb_isa_bytecode_v1` multi-step
+// white-box behavioral programs (Paper 1 + Paper 8 Theorem N6).
+//
+// Zero hardcoded program branches: every branch, bounded loop, verification hold,
+// escalating deadlock curriculum, and MCP escalation is executed strictly by
+// evaluating the priority-sorted rule table loaded from JSON bytecode.
+#pragma once
+
+#include "basalt/core/model_file.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace basalt::models::qwen4exp {
+
+struct WbIsaVm {
+    static constexpr int kNumRegs = 13;
+    static constexpr int kNumOps = 6;
+    static constexpr int kNumBankSlots = 5;
+
+    enum RegId : int {
+        REG_DOMAIN = 0,
+        REG_STAGE = 1,
+        REG_VERIFY_CNT = 2,
+        REG_RETRY_TIER = 3,
+        REG_INTERVENE_STEPS = 4,
+        REG_HOLD_STEPS = 5,
+        REG_STALL_EMA = 6,
+        REG_CLOSE_EMA = 7,
+        REG_THINK_CLOSED = 8,
+        REG_TOKEN_IDX = 9,
+        REG_DOMAIN_LOCKED = 10,
+        REG_CONSEC_STALL = 11,
+        REG_CONSEC_CLOSE = 12,
+    };
+
+    enum OpId : int {
+        OP_NOOP = 0,
+        OP_VERIFY_HOLD = 1,
+        OP_PIVOT_EXPLORE = 2,
+        OP_CONVERGE_CLOSE = 3,
+        OP_DOMAIN_FORMAT_GUARD = 4,
+        OP_ESCALATE_MCP = 5,
+    };
+
+    enum GainLaw : int {
+        GAIN_ZERO = 0,
+        GAIN_ZERO_FACTUAL_MID = 1,
+        GAIN_BOUNDED_HOLD = 2,
+        GAIN_PID_T1 = 3,
+        GAIN_PID_T2 = 4,
+        GAIN_FISHER_GUARD = 5,
+        GAIN_ZERO_MCP = 6,
+    };
+
+    enum Conj : int { CONJ_AND = 0, CONJ_OR = 1, CONJ_ELSE = 2 };
+    enum CmpOp : int { CMP_EQ = 0, CMP_GE = 1, CMP_LT = 2, CMP_IN = 3, CMP_GT = 4, CMP_LE = 5 };
+    enum UpdOp : int { UPD_SET = 0, UPD_INC = 1 };
+    enum SensorGroup : int { GRP_DOM = 0, GRP_STALL = 1, GRP_CLOSE = 2 };
+
+    struct SensorDef {
+        int sensor_id = 0;
+        bool is_moe = false;       // true = moe_expert, false = residual_channel
+        int layer = 0;
+        int index = 0;
+        int group = GRP_DOM;
+        double mu = 0.0;
+        double sd = 1.0;
+        double weight = 1.0;       // weight or polarity
+    };
+
+    struct Clause {
+        int reg_id = 0;
+        int cmp = CMP_EQ;
+        double val = 0.0;
+        std::vector<double> in_vals;
+    };
+
+    struct Update {
+        int reg_id = 0;
+        int op = UPD_SET;
+        double arg = 0.0;
+    };
+
+    struct Rule {
+        int priority = 0;
+        int conj = CONJ_ELSE;
+        std::vector<Clause> clauses;
+        std::vector<Update> updates;
+        int emit_op = OP_NOOP;
+        int gain_law = GAIN_ZERO;
+    };
+
+    struct StepOut {
+        int active_op = OP_NOOP;
+        int active_bank = -1;      // -1 for NOOP/MCP, else 0..4 (strictly One-Hot)
+        float active_gain = 0.0f;
+        bool mcp_escalated = false;
+    };
+
+    // Loaded bytecode program metadata & config
+    bool loaded = false;
+    std::string program_id;
+    double dom_threshold = 0.0;
+    double dom_lock_margin = 0.25;
+    int dom_min_tokens = 24;
+    int dom_max_tokens = 256;
+    double stall_alpha = 1.0 / 64.0;
+    double stall_tau_enter = 0.7;
+    double close_alpha = 1.0 / 6.0;
+    double close_tau_enter = 1.0;
+    double hold_gain = 0.035;
+    double pid_gamma = 0.5;
+    double pid_t1_max = 0.050;
+    double pid_t2_max = 0.060;
+    double fisher_g_max = 0.050;
+    double fisher_m_threshold = 0.60;
+
+    std::array<double, kNumRegs> reg_init{};
+    std::vector<SensorDef> sensors;
+    std::vector<Rule> rules;
+
+    // Live per-request register file & execution telemetry
+    std::array<double, kNumRegs> regs{};
+    double dom_cum = 0.0;
+    double pid_integral = 0.0;
+    int dom_lock_tok = -1;
+    int handoff_tok = -1;
+    int first_verify_hold_tok = -1;
+    int first_tier1_tok = -1;
+    int first_tier2_tok = -1;
+    int first_commit_tok = -1;
+    int multi_op_collisions = 0;
+    std::array<int, kNumOps> op_counts{};
+
+    static int parse_reg_id(const std::string& name) {
+        if (name == "R_domain") return REG_DOMAIN;
+        if (name == "R_stage") return REG_STAGE;
+        if (name == "R_verify_cnt") return REG_VERIFY_CNT;
+        if (name == "R_retry_tier") return REG_RETRY_TIER;
+        if (name == "R_intervene_steps") return REG_INTERVENE_STEPS;
+        if (name == "R_hold_steps") return REG_HOLD_STEPS;
+        if (name == "R_stall_ema") return REG_STALL_EMA;
+        if (name == "R_close_ema") return REG_CLOSE_EMA;
+        if (name == "R_think_closed") return REG_THINK_CLOSED;
+        if (name == "R_token_idx") return REG_TOKEN_IDX;
+        if (name == "R_domain_locked") return REG_DOMAIN_LOCKED;
+        if (name == "R_consec_stall") return REG_CONSEC_STALL;
+        if (name == "R_consec_close") return REG_CONSEC_CLOSE;
+        return -1;
+    }
+
+    static int parse_op_id(const std::string& name) {
+        if (name == "OP_NOOP") return OP_NOOP;
+        if (name == "OP_VERIFY_HOLD") return OP_VERIFY_HOLD;
+        if (name == "OP_PIVOT_EXPLORE") return OP_PIVOT_EXPLORE;
+        if (name == "OP_CONVERGE_CLOSE") return OP_CONVERGE_CLOSE;
+        if (name == "OP_DOMAIN_FORMAT_GUARD") return OP_DOMAIN_FORMAT_GUARD;
+        if (name == "OP_ESCALATE_MCP") return OP_ESCALATE_MCP;
+        return -1;
+    }
+
+    static int parse_gain_law(const std::string& name) {
+        if (name == "ZERO") return GAIN_ZERO;
+        if (name == "ZERO_FACTUAL_MID") return GAIN_ZERO_FACTUAL_MID;
+        if (name == "BOUNDED_HOLD_LLNA") return GAIN_BOUNDED_HOLD;
+        if (name == "SUBCRITICAL_PID_T1") return GAIN_PID_T1;
+        if (name == "SUBCRITICAL_PID_T2") return GAIN_PID_T2;
+        if (name == "FISHER_MARGIN_GUARD") return GAIN_FISHER_GUARD;
+        if (name == "ZERO_EMIT_SNAPSHOT") return GAIN_ZERO_MCP;
+        return -1;
+    }
+
+    static int parse_cmp(const std::string& s) {
+        if (s == "==") return CMP_EQ;
+        if (s == ">=") return CMP_GE;
+        if (s == "<") return CMP_LT;
+        if (s == "in") return CMP_IN;
+        if (s == ">") return CMP_GT;
+        if (s == "<=") return CMP_LE;
+        return -1;
+    }
+
+    void reset() {
+        regs = reg_init;
+        dom_cum = 0.0;
+        pid_integral = 0.0;
+        dom_lock_tok = -1;
+        handoff_tok = -1;
+        first_verify_hold_tok = -1;
+        first_tier1_tok = -1;
+        first_tier2_tok = -1;
+        first_commit_tok = -1;
+        multi_op_collisions = 0;
+        op_counts.fill(0);
+    }
+
+    bool load_from_json_text(const std::string& text, std::string& err) {
+        loaded = false;
+        basalt::core::Json root;
+        if (!basalt::core::parse_json(text.data(), text.size(), root, err) || !root.is_object()) {
+            if (err.empty()) err = "wb_isa_vm: root JSON must be an object";
+            return false;
+        }
+        const auto* schema_j = root.get("schema");
+        if (!schema_j || !schema_j->is_string() || schema_j->s != "wb_isa_bytecode_v1") {
+            err = "wb_isa_vm: expected schema wb_isa_bytecode_v1";
+            return false;
+        }
+        const auto* pid_j = root.get("program_id");
+        program_id = (pid_j && pid_j->is_string()) ? pid_j->s : "unnamed";
+
+        const auto* cfg = root.get("config");
+        if (!cfg || !cfg->is_object()) {
+            err = "wb_isa_vm: missing config object";
+            return false;
+        }
+        auto get_d = [&](const char* k, double defv) -> double {
+            const auto* v = cfg->get(k);
+            return (v && v->is_number()) ? v->num() : defv;
+        };
+        auto get_i = [&](const char* k, int defv) -> int {
+            const auto* v = cfg->get(k);
+            return (v && v->is_number()) ? (int) v->i64() : defv;
+        };
+        dom_threshold = get_d("dom_threshold", 0.0);
+        dom_lock_margin = get_d("dom_lock_margin", 0.25);
+        dom_min_tokens = get_i("dom_min_tokens", 24);
+        dom_max_tokens = get_i("dom_max_tokens", 256);
+        stall_alpha = get_d("stall_alpha", 1.0 / 64.0);
+        stall_tau_enter = get_d("stall_tau_enter", 0.7);
+        close_alpha = get_d("close_alpha", 1.0 / 6.0);
+        close_tau_enter = get_d("close_tau_enter", 1.0);
+        hold_gain = get_d("hold_gain", 0.035);
+        pid_gamma = get_d("pid_gamma", 0.5);
+        pid_t1_max = get_d("pid_t1_max", 0.050);
+        pid_t2_max = get_d("pid_t2_max", 0.060);
+        fisher_g_max = get_d("fisher_g_max", 0.050);
+        fisher_m_threshold = get_d("fisher_m_threshold", 0.60);
+
+        reg_init.fill(0.0);
+        if (const auto* rarr = root.get("registers"); rarr && rarr->is_array()) {
+            for (const auto& rj : rarr->items) {
+                if (!rj.is_object()) continue;
+                const auto* id_j = rj.get("id");
+                const auto* init_j = rj.get("init");
+                if (id_j && id_j->is_number()) {
+                    const int rid = (int) id_j->i64();
+                    if (rid >= 0 && rid < kNumRegs && init_j && init_j->is_number()) {
+                        reg_init[(size_t) rid] = init_j->num();
+                    }
+                }
+            }
+        }
+
+        sensors.clear();
+        const auto* sarr = root.get("sensors");
+        if (!sarr || !sarr->is_array() || sarr->items.empty()) {
+            err = "wb_isa_vm: missing sensors array";
+            return false;
+        }
+        for (const auto& sj : sarr->items) {
+            if (!sj.is_object()) continue;
+            SensorDef sd;
+            if (const auto* v = sj.get("sensor_id"); v && v->is_number()) sd.sensor_id = (int) v->i64();
+            if (const auto* v = sj.get("source_kind"); v && v->is_string()) sd.is_moe = (v->s == "moe_expert");
+            if (const auto* v = sj.get("layer"); v && v->is_number()) sd.layer = (int) v->i64();
+            if (const auto* v = sj.get("index"); v && v->is_number()) sd.index = (int) v->i64();
+            if (const auto* v = sj.get("mu"); v && v->is_number()) sd.mu = v->num();
+            if (const auto* v = sj.get("sd"); v && v->is_number()) sd.sd = std::max(1e-6, v->num());
+            if (const auto* v = sj.get("weight"); v && v->is_number()) sd.weight = v->num();
+            else if (const auto* vp = sj.get("polarity"); vp && vp->is_number()) sd.weight = vp->num();
+            std::string sname;
+            if (const auto* vn = sj.get("name"); vn && vn->is_string()) sname = vn->s;
+            if (const auto* vg = sj.get("group"); vg && vg->is_string()) {
+                if (vg->s == "stall") sd.group = GRP_STALL;
+                else if (vg->s == "close") sd.group = GRP_CLOSE;
+                else sd.group = GRP_DOM;
+            } else if (sname.find("STALL") != std::string::npos) {
+                sd.group = GRP_STALL;
+            } else if (sname.find("CLOSE") != std::string::npos) {
+                sd.group = GRP_CLOSE;
+            } else {
+                sd.group = GRP_DOM;
+            }
+            sensors.push_back(sd);
+        }
+
+        rules.clear();
+        const auto* ru_arr = root.get("rules");
+        if (!ru_arr || !ru_arr->is_array() || ru_arr->items.empty()) {
+            err = "wb_isa_vm: missing rules array";
+            return false;
+        }
+        for (const auto& rj : ru_arr->items) {
+            if (!rj.is_object()) continue;
+            Rule ru;
+            if (const auto* v = rj.get("priority"); v && v->is_number()) ru.priority = (int) v->i64();
+            if (const auto* v = rj.get("conjunction"); v && v->is_string()) {
+                if (v->s == "AND") ru.conj = CONJ_AND;
+                else if (v->s == "OR") ru.conj = CONJ_OR;
+                else ru.conj = CONJ_ELSE;
+            }
+            if (const auto* carr = rj.get("clauses"); carr && carr->is_array()) {
+                for (const auto& cj : carr->items) {
+                    if (!cj.is_object()) continue;
+                    Clause cl;
+                    const auto* rn = cj.get("reg");
+                    const auto* cm = cj.get("cmp");
+                    const auto* vl = cj.get("val");
+                    if (!rn || !rn->is_string() || !cm || !cm->is_string() || !vl) {
+                        err = "wb_isa_vm: malformed clause";
+                        return false;
+                    }
+                    cl.reg_id = parse_reg_id(rn->s);
+                    cl.cmp = parse_cmp(cm->s);
+                    if (cl.reg_id < 0 || cl.cmp < 0) {
+                        err = "wb_isa_vm: unknown reg or cmp in clause";
+                        return false;
+                    }
+                    if (cl.cmp == CMP_IN && vl->is_array()) {
+                        for (const auto& iv : vl->items) {
+                            if (iv.is_number()) cl.in_vals.push_back(iv.num());
+                        }
+                    } else if (vl->is_number()) {
+                        cl.val = vl->num();
+                    }
+                    ru.clauses.push_back(std::move(cl));
+                }
+            }
+            if (const auto* uarr = rj.get("updates"); uarr && uarr->is_array()) {
+                for (const auto& uj : uarr->items) {
+                    if (!uj.is_object()) continue;
+                    Update up;
+                    const auto* rn = uj.get("reg");
+                    const auto* op = uj.get("op");
+                    const auto* ag = uj.get("arg");
+                    if (!rn || !rn->is_string() || !op || !op->is_string() || !ag || !ag->is_number()) {
+                        err = "wb_isa_vm: malformed update";
+                        return false;
+                    }
+                    up.reg_id = parse_reg_id(rn->s);
+                    if (up.reg_id < 0) { err = "wb_isa_vm: unknown reg in update"; return false; }
+                    up.op = (op->s == "INC") ? UPD_INC : UPD_SET;
+                    up.arg = ag->num();
+                    ru.updates.push_back(up);
+                }
+            }
+            const auto* eop = rj.get("emit_op");
+            const auto* glw = rj.get("gain_law");
+            if (!eop || !eop->is_string() || !glw || !glw->is_string()) {
+                err = "wb_isa_vm: rule missing emit_op or gain_law";
+                return false;
+            }
+            ru.emit_op = parse_op_id(eop->s);
+            ru.gain_law = parse_gain_law(glw->s);
+            if (ru.emit_op < 0 || ru.gain_law < 0) {
+                err = "wb_isa_vm: unknown emit_op or gain_law";
+                return false;
+            }
+            rules.push_back(std::move(ru));
+        }
+        std::stable_sort(rules.begin(), rules.end(),
+                         [](const Rule& a, const Rule& b) { return a.priority < b.priority; });
+        loaded = true;
+        reset();
+        return true;
+    }
+
+    bool load_from_file(const std::string& path, std::string& err) {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) {
+            err = "wb_isa_vm: cannot open bytecode file " + path;
+            return false;
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return load_from_json_text(oss.str(), err);
+    }
+
+    static bool eval_clause(double reg_val, const Clause& cl) {
+        switch (cl.cmp) {
+            case CMP_EQ: return std::fabs(reg_val - cl.val) < 1e-9;
+            case CMP_GE: return reg_val >= cl.val;
+            case CMP_LT: return reg_val < cl.val;
+            case CMP_GT: return reg_val > cl.val;
+            case CMP_LE: return reg_val <= cl.val;
+            case CMP_IN:
+                for (double v : cl.in_vals) {
+                    if (std::fabs(reg_val - v) < 1e-9) return true;
+                }
+                return false;
+            default: return false;
+        }
+    }
+
+    // Extract standardized (dom_inst, stall_inst, close_inst) directly from live Basalt host tap buffers for one token.
+    void extract_live_sensors(const int32_t* route_ids_row,
+                              const uint16_t* route_w_fp16_row,
+                              const uint16_t* tap_res_fp16_row,
+                              int n_layers, int top_k,
+                              const int* tap_layers, int n_tap_layers, int n_embd,
+                              double& out_dom, double& out_stall, double& out_close) const {
+        double dom_acc = 0.0, stall_acc = 0.0, close_acc = 0.0, close_wsum = 0.0;
+        int dom_cnt = 0, stall_cnt = 0;
+        for (const SensorDef& s : sensors) {
+            double raw = 0.0;
+            bool ok = false;
+            if (s.is_moe) {
+                if (route_ids_row && route_w_fp16_row && s.layer >= 0 && s.layer < n_layers) {
+                    const int base = s.layer * top_k;
+                    for (int k = 0; k < top_k; ++k) {
+                        if (route_ids_row[base + k] == s.index) {
+                            raw = (double) basalt::kernels::f32_from_f16(route_w_fp16_row[base + k]);
+                            break;
+                        }
+                    }
+                    ok = true;
+                }
+            } else {
+                if (tap_res_fp16_row && s.index >= 0 && s.index < n_embd) {
+                    int tap_slot = -1;
+                    for (int m = 0; m < n_tap_layers; ++m) {
+                        if (tap_layers[m] == s.layer) { tap_slot = m; break; }
+                    }
+                    if (tap_slot >= 0) {
+                        raw = (double) basalt::kernels::f32_from_f16(tap_res_fp16_row[tap_slot * n_embd + s.index]);
+                        ok = true;
+                    }
+                }
+            }
+            if (!ok) continue;
+            const double z = (raw - s.mu) / s.sd;
+            if (s.group == GRP_DOM) {
+                dom_acc += s.weight * z;
+                ++dom_cnt;
+            } else if (s.group == GRP_STALL) {
+                stall_acc += s.weight * z;
+                ++stall_cnt;
+            } else {
+                close_acc += s.weight * z;
+                close_wsum += std::fabs(s.weight);
+            }
+        }
+        out_dom = (dom_cnt > 0) ? (dom_acc / (double) dom_cnt) : 0.0;
+        out_stall = (stall_cnt > 0) ? (stall_acc / (double) stall_cnt) : 0.0;
+        out_close = (close_wsum > 1e-6) ? (close_acc / close_wsum) : 0.0;
+    }
+
+    // Execute one strictly causal VM step at token index `t`.
+    StepOut step_token(int t, int32_t token_id, int32_t think_close_id,
+                       double dom_inst, double stall_inst, double close_inst,
+                       float live_margin) {
+        StepOut out{};
+        if (!loaded) return out;
+
+        regs[REG_TOKEN_IDX] = (double) t;
+
+        if ((int) regs[REG_DOMAIN_LOCKED] == 0) {
+            dom_cum += dom_inst;
+            if (t < dom_max_tokens) {
+                const double mean_d = dom_cum / (double) (t + 1);
+                if ((t + 1 >= dom_min_tokens && std::fabs(mean_d - dom_threshold) >= dom_lock_margin) ||
+                    (t + 1 == dom_max_tokens)) {
+                    regs[REG_DOMAIN] = (mean_d >= dom_threshold) ? 1.0 : 2.0;
+                    regs[REG_DOMAIN_LOCKED] = 1.0;
+                    dom_lock_tok = t;
+                }
+            }
+        }
+
+        const double stall_ema = (1.0 - stall_alpha) * regs[REG_STALL_EMA] + stall_alpha * stall_inst;
+        regs[REG_STALL_EMA] = stall_ema;
+        regs[REG_CONSEC_STALL] = (stall_ema >= stall_tau_enter) ? (regs[REG_CONSEC_STALL] + 1.0) : 0.0;
+
+        const double close_ema = (1.0 - close_alpha) * regs[REG_CLOSE_EMA] + close_alpha * close_inst;
+        regs[REG_CLOSE_EMA] = close_ema;
+        regs[REG_CONSEC_CLOSE] = (close_ema >= close_tau_enter) ? (regs[REG_CONSEC_CLOSE] + 1.0) : 0.0;
+
+        if (think_close_id > 0 && token_id == think_close_id) {
+            regs[REG_THINK_CLOSED] = 1.0;
+        }
+
+        int active_op = OP_NOOP;
+        int matched_gain_law = GAIN_ZERO;
+
+        for (const Rule& ru : rules) {
+            bool matched = false;
+            if (ru.conj == CONJ_ELSE) {
+                matched = true;
+            } else if (ru.conj == CONJ_AND) {
+                matched = true;
+                for (const Clause& cl : ru.clauses) {
+                    if (!eval_clause(regs[(size_t) cl.reg_id], cl)) { matched = false; break; }
+                }
+            } else {
+                matched = false;
+                for (const Clause& cl : ru.clauses) {
+                    if (eval_clause(regs[(size_t) cl.reg_id], cl)) { matched = true; break; }
+                }
+            }
+            if (matched) {
+                for (const Update& up : ru.updates) {
+                    if (up.op == UPD_SET) regs[(size_t) up.reg_id] = up.arg;
+                    else regs[(size_t) up.reg_id] += up.arg;
+                }
+                active_op = ru.emit_op;
+                matched_gain_law = ru.gain_law;
+                break;
+            }
+        }
+
+        double active_gain = 0.0;
+        switch (matched_gain_law) {
+            case GAIN_ZERO:
+            case GAIN_ZERO_FACTUAL_MID:
+                active_gain = 0.0;
+                if (active_op == OP_NOOP && (int) regs[REG_RETRY_TIER] == 0) pid_integral *= pid_gamma;
+                break;
+            case GAIN_BOUNDED_HOLD:
+                active_gain = hold_gain;
+                break;
+            case GAIN_PID_T1: {
+                const double err = std::clamp(stall_ema - stall_tau_enter + 0.5, 0.0, 1.0);
+                pid_integral = pid_gamma * pid_integral + err;
+                active_gain = std::min(pid_t1_max, 0.025 * err + 0.012 * pid_integral);
+                break;
+            }
+            case GAIN_PID_T2: {
+                const double err = std::clamp(stall_ema - stall_tau_enter + 0.5, 0.0, 1.0);
+                pid_integral = pid_gamma * pid_integral + err;
+                active_gain = std::min(pid_t2_max, 0.030 * err + 0.015 * pid_integral);
+                break;
+            }
+            case GAIN_FISHER_GUARD: {
+                pid_integral = 0.0;
+                const double m = (live_margin > 0.0f && std::isfinite(live_margin))
+                                     ? (double) live_margin
+                                     : ((int) regs[REG_THINK_CLOSED] == 1 ? 0.60 : 0.45);
+                active_gain = (m >= fisher_m_threshold)
+                                  ? fisher_g_max
+                                  : (fisher_g_max * std::max(0.0, m) / std::max(fisher_m_threshold, 1e-6));
+                break;
+            }
+            case GAIN_ZERO_MCP:
+            default:
+                pid_integral = 0.0;
+                active_gain = 0.0;
+                break;
+        }
+
+        // Strict One-Hot actuator bank routing (at most 1 of 5 orthogonal ops active per token)
+        int bank = -1;
+        if (active_op == OP_VERIFY_HOLD) {
+            bank = 0;
+            if (first_verify_hold_tok < 0) first_verify_hold_tok = t;
+        } else if (active_op == OP_PIVOT_EXPLORE) {
+            bank = 1;
+            if (first_tier1_tok < 0) first_tier1_tok = t;
+        } else if (active_op == OP_CONVERGE_CLOSE) {
+            bank = 2;
+            if (first_tier2_tok < 0) first_tier2_tok = t;
+        } else if (active_op == OP_DOMAIN_FORMAT_GUARD) {
+            bank = ((int) regs[REG_DOMAIN] == 1) ? 3 : 4;
+            if (first_commit_tok < 0) first_commit_tok = t;
+        } else if (active_op == OP_ESCALATE_MCP) {
+            bank = -1;
+            active_gain = 0.0;
+            if (handoff_tok < 0) handoff_tok = t;
+        }
+        if ((active_op == OP_NOOP || active_op == OP_ESCALATE_MCP) && active_gain != 0.0) {
+            ++multi_op_collisions;
+            active_gain = 0.0;
+        }
+        if (active_op >= 0 && active_op < kNumOps) ++op_counts[(size_t) active_op];
+
+        out.active_op = active_op;
+        out.active_bank = bank;
+        out.active_gain = (float) active_gain;
+        out.mcp_escalated = (active_op == OP_ESCALATE_MCP);
+        return out;
+    }
+
+    std::string format_summary(double vm_us_total) const {
+        char buf[512];
+        std::snprintf(
+            buf, sizeof(buf),
+            "W %s %d %d %d %d %d %d,%d,%d,%d,%d,%d %d %.2f",
+            program_id.c_str(),
+            (int) regs[REG_DOMAIN],
+            (int) regs[REG_VERIFY_CNT],
+            (int) regs[REG_RETRY_TIER],
+            (int) regs[REG_INTERVENE_STEPS],
+            handoff_tok,
+            op_counts[0], op_counts[1], op_counts[2], op_counts[3], op_counts[4], op_counts[5],
+            multi_op_collisions,
+            vm_us_total);
+        return std::string(buf);
+    }
+};
+
+}  // namespace basalt::models::qwen4exp
