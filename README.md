@@ -11,3 +11,7 @@ Basalt-ATLAS 提供 ATLAS 的 GPU 推理后端，RTX 5070（SM120）和 Colab T4
 ## 中文说明
 
 RTX 5070 使用 SM120 目录，Colab T4 使用 SM75 目录。接入 ATLAS_Lang 时请核对两端的 ABI 头文件。
+
+## Upstream credit / 上游致谢
+
+**[Basalt](https://github.com/jesdga95/basalt) — jesdga95 and the upstream contributors / 上游作者及贡献者。** Basalt is the upstream inference engine. Basalt-ATLAS is the downstream integration used for ATLAS runtime, numerical-parity and throughput checks on RTX 5070 and Colab T4. / 感谢 jesdga95 与 Basalt 上游贡献者提供推理引擎；Basalt-ATLAS 是本项目的适配版，用于 RTX 5070 与 Colab T4 上的运行、数值一致性及吞吐验证。
