@@ -1,10 +1,12 @@
 # Basalt-ATLAS
 
-[RTX 5070 / SM120](engine_sm120_rtx5070/) · [Colab T4 / SM75](engine_sm75_colab_t4/) · [API server](basalt_v12_7_openai_server.py) · [Shared ABI](wb_isa_v4_abi.h)
+[GitHub Release / 版本发布页](https://github.com/lby749/Basalt-ATLAS/releases/tag/engineering-2026-12-14) · [ATLAS bilingual papers / ATLAS 双语论文](https://github.com/lby749/ATLAS/releases/tag/preprint-2026-12-14)
 
-Choose the engine that matches your GPU. The [T4 benchmark](bench_t4_sm75_roofline_and_parity.cu) checks throughput and numerical parity. The [RTX verification kit](rtx5070_sm120_round11_nvfp4_int8_down_kit.zip) contains the NVFP4 and INT8 DOWN kernel checks.
+Basalt-ATLAS provides GPU inference backends for the ATLAS engineering stack. The RTX 5070 (SM120) and Colab T4 (SM75) paths are separate. The repository includes the API server, the shared ABI, and scripts or kits for checking numerical parity and throughput. Match the ABI with ATLAS_Lang before running compiled plans.
 
-Keep the ABI header in sync with ATLAS_Lang when integrating compiled programs.
+Basalt-ATLAS 提供 ATLAS 的 GPU 推理后端，RTX 5070（SM120）和 Colab T4（SM75）各有实现。仓库收录 API 服务、共享 ABI，以及用于核对数值一致性和吞吐的实测脚本或验证包。接入 ATLAS_Lang 的编译计划前，需核对两端 ABI。
+
+[RTX 5070 / SM120](engine_sm120_rtx5070/) · [Colab T4 / SM75](engine_sm75_colab_t4/) · [API server / API 服务](basalt_v12_7_openai_server.py) · [Shared ABI / 接口定义](wb_isa_v4_abi.h) · [T4 benchmark / T4 实测](bench_t4_sm75_roofline_and_parity.cu)
 
 ## 中文说明
 
